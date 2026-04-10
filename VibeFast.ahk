@@ -117,6 +117,8 @@ global HotkeyCaptureSuspendedHooks    := false
 global Mappings         := []
 global LastTriggerAt    := Map()
 global MappingDebounceMs := 220
+global ManualSyncHotkeys := []
+global IgnoredManualSyncKeys := Map()
 
 ResetDebugLog()
 
@@ -1189,6 +1191,153 @@ ActiveWhitelist[m.vid "_" m.pid] := true
 
 }
 
+RefreshManualSyncHotkeys()
+
+}
+
+GetMappingStepHotkey(m) {
+
+if (m.step == 1)
+        return m.hk1
+
+if (m.step == 2)
+        return m.hk2
+
+if (m.step == 3)
+        return m.hk3
+
+return ""
+
+}
+
+AdvanceMappingStep(m) {
+
+m.step++
+
+if (m.step > 3)
+        m.step := 1
+
+}
+
+GetManualSyncToken(str) {
+
+ParseHotkeyParts(str, &modifiers, &mainKey)
+
+if (modifiers.Length > 0 || mainKey = "")
+        return ""
+
+return NormalizeHotkeyToken(mainKey)
+
+}
+
+BuildManualSyncKeyName(token) {
+
+token := NormalizeHotkeyToken(token)
+
+if RegExMatch(token, "^[A-Z]$")
+        return StrLower(token)
+
+return token
+
+}
+
+RefreshManualSyncHotkeys() {
+
+global Mappings, ManualSyncHotkeys
+
+for binding in ManualSyncHotkeys {
+        try Hotkey(binding.spec, binding.handler, "Off")
+    }
+
+ManualSyncHotkeys := []
+    seen := Map()
+
+; Register manual-sync listeners only for single-key targets that appear in
+; the configured sequence. Combo hotkeys still stay on the old capture path.
+for m in Mappings {
+        if !m.enabled
+            continue
+        for hk in [m.hk1, m.hk2, m.hk3] {
+            token := GetManualSyncToken(hk)
+            if (token = "")
+                continue
+            spec := "~*" BuildManualSyncKeyName(token)
+            if seen.Has(spec)
+                continue
+            handler := HandleManualSyncHotkey.Bind(token)
+            Hotkey(spec, handler, "On")
+            ManualSyncHotkeys.Push({spec: spec, handler: handler})
+            seen[spec] := true
+        }
+    }
+
+}
+
+MarkManualSyncIgnored(str) {
+
+; Ignore the synthetic key press we just emitted, or the sequence would
+; immediately advance again when the expected key equals the sent key.
+global IgnoredManualSyncKeys
+
+token := GetManualSyncToken(str)
+
+if (token = "")
+        return
+
+if IgnoredManualSyncKeys.Has(token)
+        IgnoredManualSyncKeys[token].count += 1
+    else
+        IgnoredManualSyncKeys[token] := {count: 1, tick: A_TickCount}
+
+IgnoredManualSyncKeys[token].tick := A_TickCount
+
+}
+
+ShouldIgnoreManualSync(token) {
+
+global IgnoredManualSyncKeys
+
+if !IgnoredManualSyncKeys.Has(token)
+        return false
+
+state := IgnoredManualSyncKeys[token]
+    if (A_TickCount - state.tick > 1000) {
+        IgnoredManualSyncKeys.Delete(token)
+        return false
+    }
+
+if (state.count <= 1)
+        IgnoredManualSyncKeys.Delete(token)
+    else
+        state.count -= 1
+
+return true
+
+}
+
+HandleManualSyncHotkey(token, *) {
+
+global IsHotkeyCapturing, Mappings
+
+if IsHotkeyCapturing
+        return
+
+token := NormalizeHotkeyToken(token)
+    if ShouldIgnoreManualSync(token)
+        return
+
+; Advance only when the user manually pressed the key that the sequence is
+; currently waiting for. Any other key leaves the mapping state untouched.
+for m in Mappings {
+        if !m.enabled
+            continue
+        expected := GetManualSyncToken(GetMappingStepHotkey(m))
+        if (expected = "" || NormalizeHotkeyToken(expected) != token)
+            continue
+        AppendDebugLog("Manual sync token=" token " step=" m.step)
+        AdvanceMappingStep(m)
+    }
+
 }
 
 SaveMappingsToConfig() {
@@ -1920,25 +2069,13 @@ if !ShouldFireMapping(mappingKey)
 
 return
 
-targetHK := ""
-
-if (m.step == 1)
-
-targetHK := m.hk1
-
-else if (m.step == 2)
-
-targetHK := m.hk2
-
-else if (m.step == 3)
-
-targetHK := m.hk3
+targetHK := GetMappingStepHotkey(m)
 
 if (targetHK == "") {
 
 m.step := 1
 
-targetHK := m.hk1
+targetHK := GetMappingStepHotkey(m)
 
 }
 
@@ -1954,11 +2091,9 @@ AppendDebugLog("Trigger mapping key=" mappingKey " step=" m.step " hotkey=<empty
 
 }
 
-m.step++
-
-if (m.step > 3)
-
-m.step := 1
+; Manual keyboard sync and microphone-triggered output share the same step
+; transition helper so both paths keep the sequence aligned.
+AdvanceMappingStep(m)
 
 }
 
@@ -2091,7 +2226,10 @@ if (str == "")
 
 return
 
-SetTimer(SendMappedHotkey.Bind(str), -1)
+; Our own synthetic output also arrives as a key event. Mark it first so the
+; manual-sync listener does not treat it as a real user step.
+MarkManualSyncIgnored(str)
+    SetTimer(SendMappedHotkey.Bind(str), -1)
 
 }
 
@@ -2445,6 +2583,7 @@ accelHotkey := BuildAccelCapturedHotkey()
     if (accelHotkey != "")
         return accelHotkey
 
+; Check lone left/right modifiers first, then fall back to the generic combo path.
 standaloneModifier := GetPressedStandaloneModifierKey()
     if (standaloneModifier != "")
         return standaloneModifier
